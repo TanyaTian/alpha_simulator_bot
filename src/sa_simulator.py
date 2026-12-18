@@ -1,3 +1,4 @@
+import math
 import time
 import json
 import random
@@ -11,8 +12,9 @@ from llm_calls import generate_super_alpha_descriptions
 from self_corr_calculator import calc_self_corr, load_data, download_data
 
 
-SHARPE_THRESHOLD = 3
+SHARPE_THRESHOLD = 4
 FITNESS_THRESHOLD = 4
+PROD_QUERY_SC_THRESHOLD = 0.3
 SELF_CORRELATION_THRESHOLD = 0.4
 
 
@@ -126,7 +128,7 @@ class SASimulator:
                     s=session,
                     alpha_list=alpha_list,
                     limit_of_concurrent_simulations=self.concurrent_simulations,
-                    simulation_config={"get_stats": True}
+                    simulation_config={"get_stats": True, "check_prod_corr": False, "check_submission": False}
                 )
                 batch_succeeded = True
                 self.logger.info(f"Successfully simulated batch.")
@@ -188,8 +190,11 @@ class SASimulator:
                 sharpe_value = is_stats['sharpe'].iloc[0]
                 fitness_value = is_stats['fitness'].iloc[0]
                 
-                # 初始合格条件: Sharpe > 3 且 Fitness > 4
-                if sharpe_value > SHARPE_THRESHOLD and fitness_value > FITNESS_THRESHOLD:
+                # 初始合格条件: Sharpe >= 4 且 Fitness >= 4
+                if (pd.notna(fitness_value) and math.isfinite(fitness_value)
+                        and fitness_value >= FITNESS_THRESHOLD
+                        and pd.notna(sharpe_value) and math.isfinite(sharpe_value)
+                        and sharpe_value >= SHARPE_THRESHOLD):
                     self.logger.info(
                         f"Alpha {alpha_id} qualified with Sharpe: {sharpe_value} "
                         f"(Threshold: {SHARPE_THRESHOLD}), Fitness: {fitness_value} "
@@ -226,56 +231,48 @@ class SASimulator:
                             if os_alpha_rets.columns.duplicated().any():
                                 os_alpha_rets = os_alpha_rets.loc[:, ~os_alpha_rets.columns.duplicated()]
                         
-                        # 3. 计算 self correlation
+                        # 缺少区域数据时 calc_self_corr 会返回 0，不能据此消耗 PC 配额。
+                        if os_alpha_rets is None or os_alpha_rets.empty or not os_alpha_ids or not os_alpha_ids.get(self.region):
+                            self.logger.warning(f"Alpha {alpha_id}: missing self correlation data for {self.region}")
+                            continue
+
                         sc = calc_self_corr(alpha_id, session, os_alpha_rets, os_alpha_ids)
-                        
-                        if sc < SELF_CORRELATION_THRESHOLD:
-                            self.logger.info(
-                                f"Alpha {alpha_id} passed self correlation check with value {sc} "
-                                f"(Threshold: {SELF_CORRELATION_THRESHOLD}). Checking prod correlation."
-                            )
-                            
-                            prod_corr_result = check_prod_corr_test(session, alpha_id=alpha_id)
-                            pc = prod_corr_result['value'].max() if not prod_corr_result.empty else 1.0
-                            
-                            if pc < 0.7:
-                                self.logger.info(f"Alpha {alpha_id} passed prod correlation check with value {pc}. Qualified!")
-                                
-                                # 生成alpha描述
-                                selection_description = None
-                                combo_description = None
-                                try:
-                                    selection_description, combo_description = generate_super_alpha_descriptions(session, alpha_id)
-                                    if selection_description and combo_description:
-                                        self.logger.info(f"Generated descriptions for alpha {alpha_id}")
-                                    else:
-                                        self.logger.warning(f"Failed to generate descriptions for alpha {alpha_id}, using defaults")
-                                        selection_description = "None"
-                                        combo_description = "None"
-                                except Exception as e:
-                                    self.logger.error(f"Error generating descriptions for alpha {alpha_id}: {e}")
-                                    selection_description = "None"
-                                    combo_description = "None"
-                                
-                                # 标记合格的Alpha，设置name为SA的pc值
-                                name = f"SA_{pc:.4f}" if pc is not None else f"SA_unknown"
-                                set_alpha_properties(
-                                    session, 
-                                    alpha_id, 
-                                    tags=['qualified_super_alpha'], 
-                                    name=name,
-                                    selection_desc=selection_description,
-                                    combo_desc=combo_description)
-                                
-                                # 记录这个alpha是合格的（可选，可以记录到日志或数据库）
-                                self.logger.info(f"Alpha {alpha_id} is qualified and has been tagged")
-                            else:
-                                self.logger.info(f"Alpha {alpha_id} failed prod correlation check with value {pc}.")
+                        if pd.isna(sc) or not -1 <= sc < SELF_CORRELATION_THRESHOLD:
+                            self.logger.info(f"Alpha {alpha_id}: skipping SC={sc}")
+                            continue
+
+                        if sc < PROD_QUERY_SC_THRESHOLD:
+                            prod = check_prod_corr_test(session, alpha_id=alpha_id)
+                            pc = prod["value"].max() if prod is not None and not prod.empty else None
+                            if pd.isna(pc) or not -1 <= pc <= 1:
+                                self.logger.warning(f"Alpha {alpha_id}: no valid product correlation, skipping tag")
+                                continue
+                            name = f"SA_PC_{pc:.4f}"
                         else:
-                            self.logger.info(
-                                f"Alpha {alpha_id} failed self correlation check with value {sc} "
-                                f"(Threshold: {SELF_CORRELATION_THRESHOLD})."
-                            )
+                            name = f"SA_SC_{sc:.4f}"
+
+                        # 生成alpha描述
+                        selection_description = None
+                        combo_description = None
+                        try:
+                            selection_description, combo_description = generate_super_alpha_descriptions(session, alpha_id)
+                            if selection_description and combo_description:
+                                self.logger.info(f"Generated descriptions for alpha {alpha_id}")
+                            else:
+                                self.logger.warning(f"Failed to generate descriptions for alpha {alpha_id}, using defaults")
+                                selection_description = "None"
+                                combo_description = "None"
+                        except Exception as e:
+                            self.logger.error(f"Error generating descriptions for alpha {alpha_id}: {e}")
+                            selection_description = "None"
+                            combo_description = "None"
+
+                        response = set_alpha_properties(
+                            session, alpha_id, tags=["qualified_super_alpha"], name=name,
+                            selection_desc=selection_description, combo_desc=combo_description,
+                        )
+                        response.raise_for_status()
+                        self.logger.info(f"Alpha {alpha_id} tagged qualified_super_alpha as {name}")
                     except Exception as e:
                         self.logger.error(f"Error checking correlations for alpha {alpha_id}: {e}")
                 else:
